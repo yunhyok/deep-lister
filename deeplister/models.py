@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 
+from .spd import AuxPowerSILogs
+
 
 class EntryKind(str, Enum):
     FILE = "일반 파일"
@@ -54,6 +56,15 @@ class FileEntry:
     spd_active_nets: int | None = None
     spd_component_types: int | None = None
     spd_refdes_count: int | None = None
+    spd_port_count: int | None = None
+    spd_metal_layers: int | None = None
+    spd_modeled_types: int | None = None
+    spd_modeled_refdes: int | None = None
+    spd_model_source: str | None = None
+    spd_workflow_key: str | None = None
+    spd_power_branch_disabled: bool | None = None
+    spd_active_power_nets: int | None = None
+    spd_active_signal_nets: int | None = None
 
     @property
     def kind_label(self) -> str:
@@ -129,6 +140,7 @@ class ScanResult:
     entries: list[FileEntry]
     warnings: list[ScanWarning]
     stats: ScanStats
+    aux_logs: AuxPowerSILogs = field(default_factory=AuxPowerSILogs)
 
 
 def format_size(size_bytes: int) -> str:

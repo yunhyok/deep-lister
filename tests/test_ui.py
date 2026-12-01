@@ -54,7 +54,7 @@ def test_gui_scan_and_filter(tmp_path: Path) -> None:
 
     # Size is shown once, in bytes, followed by SPD metadata columns
     model = win.table_model
-    assert model.columnCount() == 10
+    assert model.columnCount() == 14
     assert list(FileEntryTableModel.HEADERS) == [
         "No.",
         "디렉토리 이름",
@@ -66,6 +66,10 @@ def test_gui_scan_and_filter(tmp_path: Path) -> None:
         "활성 NET 수",
         "Component Type 수",
         "RefDes 수",
+        "Port 수",
+        "SPICE 모델 Type 수",
+        "SPICE 모델 RefDes 수",
+        "모델 입력 방식",
     ]
     member_row = next(r for r in range(2) if model.entry_at(r).name == "summary.txt")
     assert model.data(model.index(member_row, 5)) == "9"

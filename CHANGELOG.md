@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.5.0] - 2026-12-01
+
+### 추가
+- **PowerSI `.spd` 심화 파싱 (SPICE 모델 분류·PI/SI 판별·포트·레이어)**:
+  - `.PartialCkt` 내부 회로를 분석하여 **실제 다단 SPICE 모델이 적용된 Component Type 수(`SPICE 모델 Type 수`)** 와 활성 인스턴스 수(**`SPICE 모델 RefDes 수`**, `Checked=0` 제외)를 분리 집계합니다.
+  - **모델 입력 방식 자동 판별(`모델 입력 방식`)**: 파일명에 의존하지 않고 `.PartialCkt` 구조만으로 `Injector`(인라인 다단 등가회로 주입), `GUI`(`xcall`/`.SUBCKT` 수동 입력), `Mixed`, `Ideal`(1소자 이상적 RLC), `None`(미입력)을 자동 분류합니다.
+  - **설계/해석 유형 자동 분류(`PI/SI 유형`)**: `WorkflowKey` 및 `.NetList` 내부 `PowerNets::BranchUnselected`·전원/신호 활성 네트 구성을 분석해 외부 CSV 유무와 무관하게 `PI`, `SI`, `PI_DC`, `SI_DCR`, `PI+SI`를 분류합니다.
+  - `.Port` 블록의 활성 **`Port 수`** 와 `.Shape` 지시어의 고유 **`금속 레이어 수`** 를 함께 추출합니다.
+- **PowerSI 부속 로그 및 AMM CSV 내부 시각·리소스 직접 추출 (`.7z` 생성 시각 미보존·NTFS 사본 보정)**:
+  - 폴더 및 압축파일(`.zip`, `.7z` 단일 패스, `.tar` 계열) 내부의 `*.spdif.log`(최초 도면 변환 시각), `<spd>.csv`(`AMM MAP FILE` 내부 저장 시각·매핑 RefDes 수), `*_PowerSI.err` / `*_PowerDC.err`, `*ResourceProfile.log`(0.01초 단위 `T0`/`T5`/`T7` 및 `Unknowns`·`Nonzeros`·피크 메모리·호스트명·CPU 수), `OWindowContents.log`, `CPU_Info.log`, `*_SimulationStatus.log`, `LayerMeshesSummary.txt`(총 FEM 메시 삼각형 수), `*.cfg`를 자동 파싱합니다.
+  - NTFS 파일 복사 시 발생하는 `생성 시각 > 수정 시각` 역전을 보정하고, 점심·야간·익일 경과 시간을 인위적으로 절삭하지 않은 원본 경과 시간(초)을 기록합니다.
+- **`SPD 시뮬레이션 분석` 및 `SPD 실행 이력` 전용 시트 + GUI `SPD 분석` 탭 추가**:
+  - `SPD 시뮬레이션 분석` 시트(`.spd`당 1행): 도면 변환 시각, `AMM CSV` 구간(`변환→CSV`, `CSV→최초실행`), `_injected.spd` 시각·용량·주입 소요 시간, 재실행에 덮어쓰이지 않는 `최초 CFG 시각` 기준 세팅 시간, 솔버 진입 시각, 메시·행렬·리소스 지표를 통합 제공합니다.
+  - `SPD 실행 이력` 시트(시뮬레이션 실행 1회당 1행): `최초 실행`과 `재실행`을 분리하여 실행별 시작 시각·출처, 솔버 진입 시각(`OWindow`/`CPU_Info`/`_lossy.lib`), 종료 시각(`.sNp` 수정일시 배제), `T0`·`T5`·`T7` 및 직전 실행 후 경과 시간을 각각 기록합니다.
+
 ## [1.4.0] - 2026-11-24
 
 ### 추가

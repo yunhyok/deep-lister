@@ -74,6 +74,7 @@ from .scanner import (
     is_supported_archive,
     temp_dir_problem,
 )
+from .spd_analysis import SpdSimulationRow, build_spd_simulation_rows
 from .theme import apply_theme, assets_dir
 
 log = logging.getLogger("deeplister.ui")
@@ -97,6 +98,10 @@ class FileEntryTableModel(QAbstractTableModel):
         "활성 NET 수",
         "Component Type 수",
         "RefDes 수",
+        "Port 수",
+        "SPICE 모델 Type 수",
+        "SPICE 모델 RefDes 수",
+        "모델 입력 방식",
     )
 
     SORT_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -175,6 +180,18 @@ class FileEntryTableModel(QAbstractTableModel):
                 )
             if col == 9:
                 return f"{entry.spd_refdes_count:,}" if entry.spd_refdes_count is not None else ""
+            if col == 10:
+                return f"{entry.spd_port_count:,}" if entry.spd_port_count is not None else ""
+            if col == 11:
+                return f"{entry.spd_modeled_types:,}" if entry.spd_modeled_types is not None else ""
+            if col == 12:
+                return (
+                    f"{entry.spd_modeled_refdes:,}"
+                    if entry.spd_modeled_refdes is not None
+                    else ""
+                )
+            if col == 13:
+                return entry.spd_model_source or ""
 
         if role == self.SORT_ROLE:
             if col == 0:
@@ -197,11 +214,19 @@ class FileEntryTableModel(QAbstractTableModel):
                 return entry.spd_component_types if entry.spd_component_types is not None else -1
             if col == 9:
                 return entry.spd_refdes_count if entry.spd_refdes_count is not None else -1
+            if col == 10:
+                return entry.spd_port_count if entry.spd_port_count is not None else -1
+            if col == 11:
+                return entry.spd_modeled_types if entry.spd_modeled_types is not None else -1
+            if col == 12:
+                return entry.spd_modeled_refdes if entry.spd_modeled_refdes is not None else -1
+            if col == 13:
+                return entry.spd_model_source or ""
 
         if role == Qt.ItemDataRole.TextAlignmentRole:
-            if col in (0, 5, 7, 8, 9):
+            if col in (0, 5, 7, 8, 9, 10, 11, 12):
                 return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            if col in (3, 4, 6):
+            if col in (3, 4, 6, 13):
                 return int(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
             return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
@@ -270,8 +295,158 @@ class WarningTableModel(QAbstractTableModel):
         return None
 
 
+class SpdSimulationTableModel(QAbstractTableModel):
+    """Table model displaying consolidated PowerSI .spd simulation timing and model metrics."""
+
+    HEADERS = (
+        "No.",
+        "디렉토리 이름",
+        "SPD 파일 이름",
+        "활성 NET",
+        "Port 수",
+        "레이어",
+        "전체 RefDes",
+        "모델 RefDes",
+        "모델 방식",
+        "PI/SI",
+        "워크플로우",
+        "실행 수",
+        "총 BNP (Bytes)",
+        "도면 변환 시각",
+        "순번",
+        "주입 소요(초)",
+        "시뮬 시작 시각",
+        "시뮬 완료 시각",
+        "세팅 소요(초)",
+        "로그 연산(초)",
+        "파일 연산(초)",
+        "미지수(Unknowns)",
+        "CPU",
+        "피크 RAM(MB)",
+        "시간 출처",
+    )
+
+    SORT_ROLE = FileEntryTableModel.SORT_ROLE
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._rows: list[SpdSimulationRow] = []
+
+    def set_rows(self, rows: list[SpdSimulationRow]) -> None:
+        self.beginResetModel()
+        self._rows = rows
+        self.endResetModel()
+
+    def clear(self) -> None:
+        self.set_rows([])
+
+    def row_at(self, row: int) -> SpdSimulationRow | None:
+        return self._rows[row] if 0 <= row < len(self._rows) else None
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(self._rows)
+
+    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(self.HEADERS)
+
+    def headerData(
+        self,
+        section: int,
+        orientation: Qt.Orientation,
+        role: int = Qt.ItemDataRole.DisplayRole,
+    ) -> Any:
+        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
+            if 0 <= section < len(self.HEADERS):
+                return self.HEADERS[section]
+        return None
+
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
+        if not index.isValid():
+            return None
+        row = index.row()
+        col = index.column()
+        if not (0 <= row < len(self._rows)):
+            return None
+        r = self._rows[row]
+
+        if role == Qt.ItemDataRole.DisplayRole:
+            vals = (
+                f"{row + 1:,}",
+                r.directory,
+                r.spd_name,
+                f"{r.active_nets:,}",
+                f"{r.port_count:,}",
+                f"{r.metal_layers:,}",
+                f"{r.refdes_count:,}",
+                f"{r.modeled_refdes:,}",
+                r.model_source,
+                r.pi_si_type,
+                r.workflow,
+                f"{r.run_count:,}",
+                f"{r.total_bnp_bytes:,}" if r.total_bnp_bytes is not None else "",
+                format_datetime(r.spdif_at) or "-",
+                str(r.spdif_rank) if r.spdif_rank is not None else "",
+                f"{r.inject_elapsed_sec:,.1f}" if r.inject_elapsed_sec is not None else "",
+                format_datetime(r.sim_start_at) or "-",
+                format_datetime(r.sim_end_at) or "-",
+                f"{r.setup_sec:,.1f}" if r.setup_sec is not None else "",
+                f"{r.log_sim_sec:,.2f}" if r.log_sim_sec is not None else "",
+                f"{r.file_sim_sec:,.1f}" if r.file_sim_sec is not None else "",
+                f"{r.unknowns:,}" if r.unknowns is not None else "",
+                f"{r.cpu_count:,}" if r.cpu_count is not None else "",
+                f"{r.peak_memory_mb:,.1f}" if r.peak_memory_mb is not None else "",
+                r.time_source,
+            )
+            return vals[col]
+
+        if role == self.SORT_ROLE:
+            sort_vals = (
+                row + 1,
+                r.directory.casefold(),
+                r.spd_name.casefold(),
+                r.active_nets,
+                r.port_count,
+                r.metal_layers,
+                r.refdes_count,
+                r.modeled_refdes,
+                r.model_source,
+                r.pi_si_type,
+                r.workflow,
+                r.run_count,
+                r.total_bnp_bytes if r.total_bnp_bytes is not None else -1,
+                format_datetime(r.spdif_at),
+                r.spdif_rank if r.spdif_rank is not None else 999999,
+                r.inject_elapsed_sec if r.inject_elapsed_sec is not None else -1.0,
+                format_datetime(r.sim_start_at),
+                format_datetime(r.sim_end_at),
+                r.setup_sec if r.setup_sec is not None else -1.0,
+                r.log_sim_sec if r.log_sim_sec is not None else -1.0,
+                r.file_sim_sec if r.file_sim_sec is not None else -1.0,
+                r.unknowns if r.unknowns is not None else -1,
+                r.cpu_count if r.cpu_count is not None else -1,
+                r.peak_memory_mb if r.peak_memory_mb is not None else -1.0,
+                r.time_source,
+            )
+            return sort_vals[col]
+
+        if role == Qt.ItemDataRole.TextAlignmentRole:
+            if col in (0, 3, 4, 5, 6, 7, 11, 12, 14, 15, 18, 19, 20, 21, 22, 23):
+                return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            if col in (8, 9, 10, 13, 16, 17):
+                return int(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
+            return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
+        if role == Qt.ItemDataRole.ToolTipRole:
+            if col in (1, 2):
+                return f"{r.directory}{os.sep}{r.spd_name}"
+            if col == 12 and r.total_bnp_bytes is not None:
+                return format_size(r.total_bnp_bytes)
+
+        return None
+
+
 class MultiColumnFilterProxy(QSortFilterProxyModel):
-    """Fast case-insensitive substring filter directly reading FileEntry fields."""
+    """Fast case-insensitive substring filter directly reading FileEntry or SpdSimulationRow."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -294,15 +469,28 @@ class MultiColumnFilterProxy(QSortFilterProxyModel):
         if not self._needle:
             return True
         model = self.sourceModel()
+        needle = self._needle
         if isinstance(model, FileEntryTableModel):
             entry = model.entry_at(source_row)
             if entry is None:
                 return False
-            needle = self._needle
             return (
                 needle in entry.name.casefold()
                 or needle in entry.directory.casefold()
                 or needle in entry.kind_label.casefold()
+                or (entry.spd_model_source is not None and needle in entry.spd_model_source.casefold())
+            )
+        if isinstance(model, SpdSimulationTableModel):
+            r = model.row_at(source_row)
+            if r is None:
+                return False
+            return (
+                needle in r.spd_name.casefold()
+                or needle in r.directory.casefold()
+                or needle in r.model_source.casefold()
+                or needle in r.pi_si_type.casefold()
+                or needle in r.workflow.casefold()
+                or needle in r.host_name.casefold()
             )
         return True
 
@@ -805,13 +993,36 @@ class MainWindow(QMainWindow):
         hdr = self.table_view.horizontalHeader()
         hdr.setStretchLastSection(False)
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        col_widths = (55, 320, 200, 145, 145, 110, 120, 95, 130, 95)
+        col_widths = (55, 300, 195, 145, 145, 105, 115, 85, 120, 85, 75, 120, 125, 95)
         for idx, width in enumerate(col_widths):
             self.table_view.setColumnWidth(idx, width)
 
         self.tabs.addTab(self.table_view, "파일 목록 (0)")
 
-        # Tab 2: Warnings table
+        # Tab 2: SPD simulation analysis table
+        self.spd_model = SpdSimulationTableModel(self)
+        self.spd_proxy_model = MultiColumnFilterProxy(self)
+        self.spd_proxy_model.setSourceModel(self.spd_model)
+        self.spd_view = QTableView()
+        self.spd_view.setModel(self.spd_proxy_model)
+        self.spd_view.setSortingEnabled(True)
+        self.spd_view.sortByColumn(0, Qt.SortOrder.AscendingOrder)
+        self.spd_view.setAlternatingRowColors(True)
+        self.spd_view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.spd_view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.spd_view.verticalHeader().setVisible(False)
+        self.spd_view.verticalHeader().setDefaultSectionSize(24)
+        self.spd_view.setWordWrap(False)
+        shdr = self.spd_view.horizontalHeader()
+        shdr.setStretchLastSection(False)
+        shdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        spd_widths = (50, 260, 210, 75, 70, 65, 90, 90, 80, 65, 95, 65, 110, 145, 55, 95, 145, 145, 95, 100, 95, 110, 55, 95, 150)
+        for idx, width in enumerate(spd_widths):
+            self.spd_view.setColumnWidth(idx, width)
+
+        self.tabs.addTab(self.spd_view, "SPD 분석 (0)")
+
+        # Tab 3: Warnings table
         self.warning_model = WarningTableModel(self)
         self.warning_view = QTableView()
         self.warning_view.setModel(self.warning_model)
@@ -827,6 +1038,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.warning_view, "경고 및 오류 (0)")
         # Let the tables give up height first so the window still fits a 768-pixel-high screen
         self.table_view.setMinimumHeight(40)
+        self.spd_view.setMinimumHeight(40)
         self.warning_view.setMinimumHeight(40)
         bottom_layout.addWidget(self.tabs, 1)
 
@@ -1075,9 +1287,11 @@ class MainWindow(QMainWindow):
         self._last_result = None
         self._scan_log_offset = logsetup.current_log_size()
         self.table_model.clear()
+        self.spd_model.clear()
         self.warning_model.clear()
         self.tabs.setTabText(0, "파일 목록 (0)")
-        self.tabs.setTabText(1, "경고 및 오류 (0)")
+        self.tabs.setTabText(1, "SPD 분석 (0)")
+        self.tabs.setTabText(2, "경고 및 오류 (0)")
         self.lbl_filter_count.setText("")
 
         self.progress_bar.setRange(0, 0)
@@ -1118,11 +1332,14 @@ class MainWindow(QMainWindow):
         self._is_scanning = False
         self._last_result = result
         self.table_model.set_entries(result.entries)
+        spd_rows = build_spd_simulation_rows(result.entries, result.aux_logs)
+        self.spd_model.set_rows(spd_rows)
         self.warning_model.set_warnings(result.warnings)
 
         stats = result.stats
         self.tabs.setTabText(0, f"파일 목록 ({stats.total_entries:,})")
-        self.tabs.setTabText(1, f"경고 및 오류 ({len(result.warnings):,})")
+        self.tabs.setTabText(1, f"SPD 분석 ({len(spd_rows):,})")
+        self.tabs.setTabText(2, f"경고 및 오류 ({len(result.warnings):,})")
 
         self.lbl_stat_entries.setText(f"항목: {stats.total_entries:,}")
         self.lbl_stat_archives.setText(f"탐색 압축: {stats.archives_scanned:,}")
@@ -1174,6 +1391,7 @@ class MainWindow(QMainWindow):
     def _apply_filter_now(self) -> None:
         text = self.edit_filter.text()
         self.proxy_model.set_search_text(text)
+        self.spd_proxy_model.set_search_text(text)
         total = self.table_model.rowCount()
         shown = self.proxy_model.rowCount()
         if text.strip():

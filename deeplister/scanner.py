@@ -38,7 +38,17 @@ from .models import (
     ScanWarning,
     format_size,
 )
-from .spd import SpdCounter, SpdInfo, is_spd_file, parse_spd_file, parse_spd_stream
+from .spd import (
+    MAX_AUX_LOG_BYTES,
+    AuxPowerSILogs,
+    SpdCounter,
+    SpdInfo,
+    is_powersi_aux_file,
+    is_spd_file,
+    parse_powersi_aux_bytes,
+    parse_spd_file,
+    parse_spd_stream,
+)
 
 log = logging.getLogger("deeplister.scanner")
 
@@ -422,17 +432,72 @@ class _Spd7zIO(py7zr.io.Py7zIO):
         return self._counter.finish()
 
 
-class _Spd7zWriterFactory(py7zr.io.WriterFactory):
-    """Create streaming _Spd7zIO writers keyed by 7z member filename."""
+class _Aux7zIO(py7zr.io.Py7zIO):
+    """Buffer small PowerSI auxiliary text logs from 7z up to MAX_AUX_LOG_BYTES in memory."""
 
-    def __init__(self, cancel_event: threading.Event) -> None:
+    def __init__(self, cancel_event: threading.Event, limit: int = MAX_AUX_LOG_BYTES) -> None:
         self._cancel_event = cancel_event
+        self._limit = limit
+        self._buf = bytearray()
+        self._size = 0
+        self._overflow = False
+
+    def write(self, s: bytes | bytearray) -> int:
+        if self._cancel_event.is_set():
+            raise _ScanCancelled()
+        n = len(s)
+        self._size += n
+        if not self._overflow:
+            if len(self._buf) + n <= self._limit:
+                self._buf.extend(s)
+            else:
+                self._overflow = True
+                self._buf.clear()
+        return n
+
+    def read(self, size: int | None = None) -> bytes:
+        return b""
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._size
+
+    def flush(self) -> None:
+        pass
+
+    def size(self) -> int:
+        return self._size
+
+    def close(self) -> None:
+        pass
+
+    def get_bytes(self) -> bytes | None:
+        return None if self._overflow else bytes(self._buf)
+
+
+class _Spd7zWriterFactory(py7zr.io.WriterFactory):
+    """Create streaming _Spd7zIO or bounded _Aux7zIO writers keyed by 7z member filename."""
+
+    def __init__(self, cancel_event: threading.Event, spd_names: set[str] | None = None) -> None:
+        self._cancel_event = cancel_event
+        self._spd_names = spd_names
         self.writers: dict[str, _Spd7zIO] = {}
+        self.aux_writers: dict[str, _Aux7zIO] = {}
 
     def create(self, filename: str) -> py7zr.io.Py7zIO:
-        writer = _Spd7zIO(self._cancel_event)
-        self.writers[filename] = writer
-        return writer
+        if self._spd_names is None or filename in self._spd_names:
+            writer = _Spd7zIO(self._cancel_event)
+            self.writers[filename] = writer
+            return writer
+        aux_w = _Aux7zIO(self._cancel_event)
+        self.aux_writers[filename] = aux_w
+        return aux_w
+
+
+def _earliest_time(created: datetime | None, modified: datetime | None) -> datetime | None:
+    """Return earliest non-None timestamp (handles NTFS file copies where created > modified)."""
+    if created is not None and modified is not None:
+        return created if created <= modified else modified
+    return created if created is not None else modified
 
 
 def _apply_spd_info(entry: FileEntry, info: SpdInfo | None) -> None:
@@ -441,6 +506,15 @@ def _apply_spd_info(entry: FileEntry, info: SpdInfo | None) -> None:
     entry.spd_active_nets = info.active_nets
     entry.spd_component_types = info.component_types
     entry.spd_refdes_count = info.refdes_count
+    entry.spd_port_count = info.port_count
+    entry.spd_metal_layers = info.metal_layers
+    entry.spd_modeled_types = info.modeled_types
+    entry.spd_modeled_refdes = info.modeled_refdes
+    entry.spd_model_source = info.model_source
+    entry.spd_workflow_key = info.workflow_key
+    entry.spd_power_branch_disabled = info.power_branch_disabled
+    entry.spd_active_power_nets = info.active_power_nets
+    entry.spd_active_signal_nets = info.active_signal_nets
 
 
 @dataclass(slots=True)
@@ -504,6 +578,7 @@ class ScanEngine:
         self._result_lock = threading.Lock()
         self._entries: list[FileEntry] = []
         self._warnings: list[ScanWarning] = []
+        self._aux_logs = AuxPowerSILogs()
         self._archives_scanned = 0
         self._archives_without_created = 0
         self._total_size = 0
@@ -534,6 +609,7 @@ class ScanEngine:
         self._last_progress_time = 0.0
         self._entries.clear()
         self._warnings.clear()
+        self._aux_logs = AuxPowerSILogs()
         self._archives_scanned = 0
         self._archives_without_created = 0
         self._total_size = 0
@@ -647,7 +723,39 @@ class ScanEngine:
         )
         self._emit_progress(force=True)
         self._log_summary(stats)
-        return ScanResult(entries=list(self._entries), warnings=list(self._warnings), stats=stats)
+        return ScanResult(
+            entries=list(self._entries),
+            warnings=list(self._warnings),
+            stats=stats,
+            aux_logs=self._aux_logs,
+        )
+
+    def _merge_aux_logs(self, local_aux: AuxPowerSILogs) -> None:
+        if not (
+            local_aux.spdif_logs
+            or local_aux.err_logs
+            or local_aux.resource_profiles
+            or local_aux.amm_csvs
+            or local_aux.owindow_runs
+            or local_aux.sim_statuses
+            or local_aux.mesh_triangles_by_dir
+            or local_aux.cfg_cpus
+            or local_aux.cpu_info_timestamps
+        ):
+            return
+        with self._result_lock:
+            self._aux_logs.spdif_logs.extend(local_aux.spdif_logs)
+            self._aux_logs.err_logs.extend(local_aux.err_logs)
+            self._aux_logs.resource_profiles.extend(local_aux.resource_profiles)
+            self._aux_logs.amm_csvs.extend(local_aux.amm_csvs)
+            self._aux_logs.owindow_runs.extend(local_aux.owindow_runs)
+            self._aux_logs.sim_statuses.extend(local_aux.sim_statuses)
+            for d, tri in local_aux.mesh_triangles_by_dir.items():
+                if tri > self._aux_logs.mesh_triangles_by_dir.get(d, 0):
+                    self._aux_logs.mesh_triangles_by_dir[d] = tri
+            self._aux_logs.cfg_cpus.update(local_aux.cfg_cpus)
+            for d, dts in local_aux.cpu_info_timestamps.items():
+                self._aux_logs.cpu_info_timestamps.setdefault(d, []).extend(dts)
 
     def _try_reserve_memory(self, nbytes: int) -> bool:
         """Reserve from the global in-memory nested-archive budget."""
@@ -1059,6 +1167,17 @@ class ScanEngine:
             )
             if is_spd_file(path.name):
                 _apply_spd_info(entry, self._read_spd_file(path))
+            elif is_powersi_aux_file(path.name, st.st_size) and 0 < st.st_size <= MAX_AUX_LOG_BYTES:
+                try:
+                    aux = parse_powersi_aux_bytes(
+                        str(path.parent),
+                        path.name,
+                        path.read_bytes(),
+                        file_time=_earliest_time(created, modified),
+                    )
+                    self._merge_aux_logs(aux)
+                except OSError:
+                    pass
             self._add_entries([entry], current_path=str(path))
             if archive_type == "unsupported_rar" and self.options.scan_archives:
                 self._add_warning(
@@ -1138,6 +1257,20 @@ class ScanEngine:
                                 )
                                 if is_spd_file(de.name):
                                     _apply_spd_info(entry, self._read_spd_file(Path(de.path)))
+                                elif (
+                                    is_powersi_aux_file(de.name, st.st_size)
+                                    and 0 < st.st_size <= MAX_AUX_LOG_BYTES
+                                ):
+                                    try:
+                                        aux = parse_powersi_aux_bytes(
+                                            str(dir_path),
+                                            de.name,
+                                            Path(de.path).read_bytes(),
+                                            file_time=_earliest_time(created, modified),
+                                        )
+                                        self._merge_aux_logs(aux)
+                                    except OSError:
+                                        pass
                                 local_entries.append(entry)
                                 if (
                                     archive_type == "unsupported_rar"
@@ -1490,6 +1623,22 @@ class ScanEngine:
                                         f"SPD 파일 읽기 실패: {exc}",
                                         exc=exc,
                                     )
+                        elif (
+                            is_powersi_aux_file(name, info.file_size)
+                            and not (info.flag_bits & 0x1)
+                            and 0 < info.file_size <= MAX_AUX_LOG_BYTES
+                        ):
+                            try:
+                                with zf.open(info, "r") as member_stream:
+                                    aux = parse_powersi_aux_bytes(
+                                        directory,
+                                        name,
+                                        member_stream.read(MAX_AUX_LOG_BYTES + 1),
+                                        file_time=_earliest_time(created, modified),
+                                    )
+                                    self._merge_aux_logs(aux)
+                            except Exception:
+                                pass
                         local_entries.append(entry)
                         if nested_type == "unsupported_rar":
                             self._add_warning(
@@ -1632,6 +1781,20 @@ class ScanEngine:
                                     f"TAR 내부 SPD 파일 읽기 실패: {exc}",
                                     exc=exc,
                                 )
+                        elif is_powersi_aux_file(name, member.size) and 0 < member.size <= MAX_AUX_LOG_BYTES:
+                            try:
+                                extracted = tf.extractfile(member)
+                                if extracted is not None:
+                                    with extracted:
+                                        aux = parse_powersi_aux_bytes(
+                                            directory,
+                                            name,
+                                            extracted.read(MAX_AUX_LOG_BYTES + 1),
+                                            file_time=_earliest_time(created, modified),
+                                        )
+                                        self._merge_aux_logs(aux)
+                            except Exception:
+                                pass
                         local_entries.append(entry)
                         if nested_type == "unsupported_rar":
                             self._add_warning(
@@ -1666,6 +1829,8 @@ class ScanEngine:
         nested_targets: list[tuple[str, str, str, int]] = []
         # (raw_member_name, member_vpath, entry)
         spd_targets: list[tuple[str, str, FileEntry]] = []
+        # (raw_member_name, entry)
+        aux_targets: list[tuple[str, FileEntry]] = []
         has_ctime_property = False  # 7z header carries the optional creation-time property
         note = ""
 
@@ -1765,6 +1930,8 @@ class ScanEngine:
                             local_entries.append(entry)
                             if is_spd_file(name):
                                 spd_targets.append((raw_name, member_vpath, entry))
+                            elif is_powersi_aux_file(name, size) and 0 < size <= MAX_AUX_LOG_BYTES:
+                                aux_targets.append((raw_name, entry))
                             if nested_type == "unsupported_rar":
                                 self._add_warning(
                                     member_vpath,
@@ -1819,9 +1986,14 @@ class ScanEngine:
                             local_entries.append(entry)
                             if is_spd_file(name):
                                 spd_targets.append((fi.filename, member_vpath, entry))
+                            elif (
+                                is_powersi_aux_file(name, int(fi.uncompressed or 0))
+                                and 0 < int(fi.uncompressed or 0) <= MAX_AUX_LOG_BYTES
+                            ):
+                                aux_targets.append((fi.filename, entry))
 
-                if spd_targets and not self.cancel_event.is_set():
-                    self._extract_7z_spd(task, sz, spd_targets)
+                if (spd_targets or aux_targets) and not self.cancel_event.is_set():
+                    self._extract_7z_spd(task, sz, spd_targets, aux_targets)
 
                 # Extract nested archive members via WriterFactory directly to UUID temp files
                 # (never writes raw archive paths to disk: immune to ../ traversal & Windows MAX_PATH)
@@ -1860,26 +2032,32 @@ class ScanEngine:
         task: _ArchiveTask,
         sz: py7zr.SevenZipFile,
         targets: list[tuple[str, str, FileEntry]],
+        aux_targets: list[tuple[str, FileEntry]] | None = None,
     ) -> None:
-        """Stream .spd members from a 7z archive directly into SpdCounter without temp files."""
-        factory = _Spd7zWriterFactory(self.cancel_event)
+        """Stream .spd and PowerSI auxiliary logs from a 7z archive in one pass without temp files."""
+        aux_list = aux_targets or []
+        spd_name_set = {t[0] for t in targets}
+        all_names = [t[0] for t in targets] + [a[0] for a in aux_list if a[0] not in spd_name_set]
+        factory = _Spd7zWriterFactory(self.cancel_event, spd_names=spd_name_set)
         try:
             sz.reset()
-            sz.extract(targets=[t[0] for t in targets], factory=factory)
+            sz.extract(targets=all_names, factory=factory)
         except _ScanCancelled:
             return
         except py7zr.exceptions.PasswordRequired:
-            self._add_warning(
-                task.virtual_path,
-                "암호화된 7z 항목이 포함되어 SPD 내부 정보를 읽을 수 없습니다.",
-            )
+            if targets:
+                self._add_warning(
+                    task.virtual_path,
+                    "암호화된 7z 항목이 포함되어 SPD 내부 정보를 읽을 수 없습니다.",
+                )
             return
         except Exception as exc:
-            self._add_warning(
-                task.virtual_path,
-                f"7z 내부 SPD 파일 분석 오류: {exc}",
-                exc=exc,
-            )
+            if targets:
+                self._add_warning(
+                    task.virtual_path,
+                    f"7z 내부 SPD 파일 분석 오류: {exc}",
+                    exc=exc,
+                )
             return
 
         for raw_name, member_vpath, entry in targets:
@@ -1888,6 +2066,23 @@ class ScanEngine:
                 self._add_warning(member_vpath, "7z에서 SPD 파일을 읽지 못했습니다.")
                 continue
             _apply_spd_info(entry, writer.finish())
+
+        if aux_list:
+            local_aux = AuxPowerSILogs()
+            for raw_name, entry in aux_list:
+                aux_w = factory.aux_writers.get(raw_name)
+                if aux_w is None:
+                    continue
+                data = aux_w.get_bytes()
+                if data:
+                    parse_powersi_aux_bytes(
+                        entry.directory,
+                        entry.name,
+                        data,
+                        file_time=_earliest_time(entry.created_at, entry.modified_at),
+                        out=local_aux,
+                    )
+            self._merge_aux_logs(local_aux)
 
     def _extract_7z_nested(
         self,
